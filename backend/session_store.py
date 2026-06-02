@@ -13,9 +13,82 @@ WHAT IS SAVED at the bottom of this file for a plain-English breakdown.
 """
 
 import json
+import os
 from pathlib import Path
 
 from claude_agent_sdk.types import SessionKey, SessionStoreEntry
+
+
+# ── Context budget (the heart of cost control) ────────────────────────────────
+# On resume the SDK replays the WHOLE transcript through load(), so a long chat
+# resends every prior turn — cost per turn grows without bound. We cap the
+# replayed history once it crosses a high-water mark.
+#
+# IMPORTANT — why the cut snaps to a grid: prompt caching keys on a *stable*
+# prefix. The store keeps the FULL transcript and load() re-trims a view every
+# turn, so a plain "keep last N tokens" window would slide forward one turn each
+# turn — moving the cache breakpoint and forcing expensive cache_creation
+# instead of cheap cache_read on every single turn. Instead we drop the oldest
+# turns in fixed blocks of CONTEXT_TRIM_BLOCK turns: the cut point only jumps
+# once per block, so the prefix (and the cache) stays stable in between.
+# Set CONTEXT_TOKEN_BUDGET=0 to disable trimming entirely (full replay).
+CONTEXT_TOKEN_BUDGET = int(os.getenv("CONTEXT_TOKEN_BUDGET", "8000"))
+# Drop oldest turns in multiples of this many turns (the cache-stable step).
+CONTEXT_TRIM_BLOCK = max(1, int(os.getenv("CONTEXT_TRIM_BLOCK", "4")))
+# Always keep at least this many of the most recent user turns regardless of size.
+CONTEXT_MIN_TURNS = int(os.getenv("CONTEXT_MIN_TURNS", "2"))
+
+_CHARS_PER_TOKEN = 4  # rough heuristic; we only need budgeting, not exactness
+
+
+def _estimate_tokens(entry: dict) -> int:
+    """Cheap token estimate for one transcript entry (chars / 4)."""
+    msg = entry.get("message")
+    text = json.dumps(msg, ensure_ascii=False) if msg is not None else ""
+    return len(text) // _CHARS_PER_TOKEN
+
+
+def _trim_to_budget(entries: list[dict]) -> list[dict]:
+    """Bound the replayed transcript, dropping oldest turns in cache-stable blocks.
+
+    Finds the fewest leading turns to drop so the remaining tail fits
+    CONTEXT_TOKEN_BUDGET, rounds that count UP to a multiple of
+    CONTEXT_TRIM_BLOCK (so the cut only moves once per block, keeping the cache
+    prefix stable), never drops below CONTEXT_MIN_TURNS, then re-roots the first
+    kept user message (parentUuid=None). Fails safe: any anomaly returns full.
+    """
+    if CONTEXT_TOKEN_BUDGET <= 0 or not entries:
+        return entries
+
+    user_idxs = [i for i, e in enumerate(entries) if e.get("type") == "user"]
+    n = len(user_idxs)
+    if n <= CONTEXT_MIN_TURNS:
+        return entries  # short enough that trimming can't help
+
+    # tail_tokens[d] = estimated tokens from the d-th user turn (0-based) to end.
+    # Smallest d whose tail fits the budget = minimum turns we must drop.
+    drop = 0
+    max_drop = n - CONTEXT_MIN_TURNS
+    for d in range(0, max_drop + 1):
+        tail = sum(_estimate_tokens(entries[k]) for k in range(user_idxs[d], len(entries)))
+        if tail <= CONTEXT_TOKEN_BUDGET:
+            drop = d
+            break
+    else:
+        drop = max_drop  # even the floor exceeds budget — keep the minimum
+
+    # Snap up to a block boundary so the cut point is stable across the block.
+    drop = min(((drop + CONTEXT_TRIM_BLOCK - 1) // CONTEXT_TRIM_BLOCK) * CONTEXT_TRIM_BLOCK, max_drop)
+    if drop <= 0:
+        return entries  # nothing to drop
+
+    cut_idx = user_idxs[drop]
+    kept = [dict(e) for e in entries[cut_idx:]]
+    if kept and kept[0].get("type") == "user":
+        kept[0]["parentUuid"] = None  # re-root so the CLI sees a valid chain
+    else:
+        return entries  # unexpected boundary — don't risk a corrupt resume
+    return kept
 
 
 class FileSessionStore:
@@ -80,6 +153,11 @@ class FileSessionStore:
                 line = line.strip()
                 if line:
                     entries.append(json.loads(line))
+        if not entries:
+            return None
+        # Trim only the main conversation, never subagent transcripts.
+        if not key.get("subpath"):
+            entries = _trim_to_budget(entries)
         return entries or None
 
 

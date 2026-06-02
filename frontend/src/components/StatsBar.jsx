@@ -33,9 +33,12 @@ export default function StatsBar({ stats, messageCount }) {
     totalDurationMs = 0,
     startedAt,
     model,
+    contextTokens = 0,
+    contextBudget = 0,
   } = stats;
 
   const totalTokens = inputTokens + outputTokens;
+  const contextPct = contextBudget > 0 ? Math.round((contextTokens / contextBudget) * 100) : null;
   const avgResponseSec = turnCount > 0 ? (totalDurationMs / turnCount / 1000).toFixed(1) : null;
   const sessionAge = startedAt ? formatAge(now - startedAt) : null;
 
@@ -61,6 +64,21 @@ export default function StatsBar({ stats, messageCount }) {
             label="tokens"
             value={formatTokens(totalTokens)}
             tooltip={`${inputTokens.toLocaleString()} in · ${outputTokens.toLocaleString()} out`}
+          />
+        )}
+
+        {/* ── Context size (latest turn) — the live request size ───────── */}
+        {contextTokens > 0 && (
+          <Stat
+            icon="▤"
+            label="context"
+            value={formatTokens(contextTokens)}
+            tooltip={
+              contextPct !== null
+                ? `${contextTokens.toLocaleString()} tokens this turn · ${contextPct}% of ${contextBudget.toLocaleString()} budget`
+                : `${contextTokens.toLocaleString()} tokens this turn`
+            }
+            accent={contextPct !== null && contextPct >= 90}
           />
         )}
 
