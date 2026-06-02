@@ -27,7 +27,7 @@ from typing import AsyncGenerator
 # ClaudeAgentOptions()  → configures HOW the agent runs (tools, model, session, etc.)
 from claude_agent_sdk import query, ClaudeAgentOptions
 
-from session_store import FileSessionStore
+from session_store import FileSessionStore, CONTEXT_TOKEN_BUDGET
 
 # One shared store instance — all sessions write under backend/logs/
 _store = FileSessionStore(base_dir="logs")
@@ -148,13 +148,24 @@ async def stream_chat(
             # Contains session_id, cost, token usage, and timing.
             elif isinstance(message, ResultMessage):
                 usage = message.usage or {}
+                input_tokens = usage.get("input_tokens", 0)
+                cache_read = usage.get("cache_read_input_tokens", 0)
+                cache_create = usage.get("cache_creation_input_tokens", 0)
+                # Everything fed into the model this turn = the live context size.
+                # This is the number that grows as a chat lengthens, so it's the
+                # real signal for "how well are we handling context."
+                context_tokens = input_tokens + cache_read + cache_create
                 yield _sse({
                     "type": "done",
                     "session_id": message.session_id,
                     "model": MODEL,
                     "cost_usd": message.total_cost_usd,
-                    "input_tokens": usage.get("input_tokens", 0),
+                    "input_tokens": input_tokens,
                     "output_tokens": usage.get("output_tokens", 0),
+                    "cache_read_tokens": cache_read,
+                    "cache_creation_tokens": cache_create,
+                    "context_tokens": context_tokens,
+                    "context_budget": CONTEXT_TOKEN_BUDGET,
                     "duration_ms": message.duration_ms,
                     "tool_uses": tool_uses_this_turn,
                 })

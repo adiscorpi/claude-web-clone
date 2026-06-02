@@ -206,6 +206,10 @@ export default function App() {
                 totalDurationMs:(prev.totalDurationMs?? 0) + (data.duration_ms   ?? 0),
                 startedAt:       prev.startedAt ?? Date.now(),
                 model:           data.model ?? prev.model,
+                // Latest-turn context window size (NOT accumulated) — this is
+                // the live signal for how big each replayed request is.
+                contextTokens:   data.context_tokens ?? prev.contextTokens ?? 0,
+                contextBudget:   data.context_budget ?? prev.contextBudget ?? 0,
               },
             };
           });
